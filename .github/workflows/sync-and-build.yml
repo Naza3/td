@@ -1,0 +1,255 @@
+name: Sync Upstream & Build TDLib
+
+on:
+  schedule:
+    # 每天 UTC 02:00（北京时间 10:00）检查一次官方更新
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '即使版本号未变化也强制重新编译并更新 Release'
+        type: boolean
+        default: false
+      ref:
+        description: '指定要编译的 commit/tag（留空则使用官方最新 master）'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tdlib-sync-and-build
+  cancel-in-progress: false
+
+jobs:
+  # 1. 同步官方仓库并检测版本号变化
+  sync:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      commit: ${{ steps.check.outputs.commit }}
+
+    steps:
+      - name: Checkout fork master
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Sync upstream & detect new version
+        id: check
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        run: |
+          set -euo pipefail
+
+          git remote add upstream https://github.com/tdlib/td.git
+          git fetch upstream master --tags
+
+          # 将官方 master 原样同步到你的 fork master（纯净镜像）
+          git push origin refs/remotes/upstream/master:refs/heads/master
+
+          # 确定本次检查的目标提交
+          if [ -n "$INPUT_REF" ]; then
+            git checkout "$INPUT_REF"
+          else
+            git checkout upstream/master
+          fi
+
+          COMMIT_SHA=$(git rev-parse HEAD)
+          VERSION=$(grep -E '^project\(TDLib VERSION ' CMakeLists.txt | sed -E 's/.*VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "::error::无法从 CMakeLists.txt 解析 TDLib 版本号"
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          echo "Detected TDLib ${VERSION} (tag: ${TAG}, commit: ${COMMIT_SHA})"
+
+          # 检查你的仓库是否已存在该版本 tag
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q "refs/tags/${TAG}$"; then
+            TAG_EXISTS="true"
+          else
+            TAG_EXISTS="false"
+          fi
+
+          SHOULD_BUILD="false"
+          if [ "$TAG_EXISTS" = "false" ]; then
+            # 如果官方本身没打该 tag，则自动创建一个附注 tag；若官方已打则直接推送
+            if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              git config user.name "github-actions[bot]"
+              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+              git tag -a "$TAG" "$COMMIT_SHA" -m "TDLib ${VERSION}"
+            fi
+            git push origin "refs/tags/${TAG}"
+            SHOULD_BUILD="true"
+          elif [ "$FORCE_BUILD" = "true" ]; then
+            SHOULD_BUILD="true"
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "commit=${COMMIT_SHA}"
+          } >> "$GITHUB_OUTPUT"
+
+  # 2. 多平台矩阵编译
+  build:
+    needs: sync
+    if: needs.sync.outputs.should_build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            artifact_name: linux-x64
+          # 公开仓库免费支持 ARM64 Runner；如果是私有仓库可注释掉下面两行
+          - os: ubuntu-24.04-arm
+            artifact_name: linux-arm64
+          - os: macos-15
+            artifact_name: macos-arm64
+          # 如需 Intel Mac 可取消下面两行注释
+          # - os: macos-15-intel
+          #   artifact_name: macos-x64
+          - os: windows-2022
+            artifact_name: windows-x64
+
+    runs-on: ${{ matrix.os }}
+    env:
+      TD_VERSION: ${{ needs.sync.outputs.version }}
+      ARTIFACT_NAME: ${{ matrix.artifact_name }}
+
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync.outputs.commit }}
+
+      # ---------- Linux ----------
+      - name: Install dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make git zlib1g-dev libssl-dev gperf php-cli cmake clang ninja-build
+
+      - name: Build & Install (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          # 使用 clang + ninja 内存占用显著低于 gcc；若私有仓库(8GB RAM)仍 OOM，可先执行 php SplitSource.php
+          mkdir build && cd build
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/tdlib-install" \
+            -DBUILD_TESTING=OFF \
+            -DTD_ENABLE_PCH=ON \
+            ..
+          cmake --build . --target install -j"$(nproc)"
+
+      # ---------- macOS ----------
+      - name: Install dependencies (macOS)
+        if: runner.os == 'macOS'
+        run: brew install gperf cmake openssl@3 ninja
+
+      - name: Build & Install (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          OPENSSL_ROOT=$(brew --prefix openssl@3)
+          mkdir build && cd build
+          cmake -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/tdlib-install" \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT" \
+            -DBUILD_TESTING=OFF \
+            -DTD_ENABLE_PCH=ON \
+            ..
+          cmake --build . --target install -j"$(sysctl -n hw.ncpu)"
+
+      # ---------- Windows ----------
+      - name: Cache vcpkg archives (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\vcpkg\archives
+          key: vcpkg-tdlib-x64-${{ runner.os }}
+
+      - name: Install dependencies via vcpkg (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install gperf:x64-windows openssl:x64-windows zlib:x64-windows
+
+      - name: Build & Install (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          Set-Location build
+          cmake -A x64 `
+            -DCMAKE_INSTALL_PREFIX="$env:GITHUB_WORKSPACE\tdlib-install" `
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            -DBUILD_TESTING=OFF `
+            -DTD_ENABLE_MULTI_PROCESSOR_COMPILATION=ON `
+            ..
+          cmake --build . --target install --config Release
+          # 一并打包 OpenSSL / zlib 运行时 DLL，避免目标机器缺 DLL
+          New-Item -ItemType Directory -Force -Path "$env:GITHUB_WORKSPACE\tdlib-install\bin" | Out-Null
+          Copy-Item "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows\bin\*.dll" `
+            -Destination "$env:GITHUB_WORKSPACE\tdlib-install\bin\" -Force
+
+      # ---------- 打包产物 ----------
+      - name: Package (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: |
+          tar -czf "$GITHUB_WORKSPACE/tdlib-${TD_VERSION}-${ARTIFACT_NAME}.tar.gz" \
+            -C "$GITHUB_WORKSPACE/tdlib-install" .
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "$env:GITHUB_WORKSPACE\tdlib-install\*" `
+            -DestinationPath "$env:GITHUB_WORKSPACE\tdlib-$env:TD_VERSION-$env:ARTIFACT_NAME.zip"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tdlib-${{ matrix.artifact_name }}
+          path: |
+            tdlib-*.tar.gz
+            tdlib-*.zip
+          retention-days: 7
+
+  # 3. 汇总产物并发布 GitHub Release
+  release:
+    needs: [sync, build]
+    if: needs.sync.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.sync.outputs.tag }}
+          name: TDLib ${{ needs.sync.outputs.version }}
+          body: |
+            自动同步并构建自官方 TDLib **${{ needs.sync.outputs.version }}**。
+
+            - 上游提交：https://github.com/tdlib/td/commit/${{ needs.sync.outputs.commit }}
+          files: dist/*
