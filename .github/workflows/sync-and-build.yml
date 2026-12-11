@@ -3,7 +3,7 @@ name: Sync Upstream & Build TDLib
 on:
   schedule:
     # 每天 UTC 02:00（北京时间 10:00）检查一次官方更新
-    - cron: '0 2 * * *'
+    - cron: '27 8,20 * * *'
   workflow_dispatch:
     inputs:
       force_build:
