@@ -48,7 +48,7 @@ jobs:
           set -euo pipefail
 
           git remote add upstream https://github.com/tdlib/td.git
-          git fetch upstream master --tags
+          git fetch upstream master --tags --force
 
           # 将官方 master 原样同步到你的 fork master（纯净镜像）
           git push origin refs/remotes/upstream/master:refs/heads/master
